@@ -1,0 +1,431 @@
+---
+title: "How long will the board last?"
+subtitle: "Why an industrial control board rated for **200 years** by the handbook will typically fail after **about 8**, which two parts cause it, and how many spares the warehouse really needs."
+description: "Interactive Bayesian reliability analysis of an industrial I/O board from its schematic and datasheets, with live what-if questions and a spare-part forecast."
+format:
+  html:
+    toc: true
+    toc-title: "On this page"
+    css: styles.css
+    page-layout: article
+execute:
+  echo: false
+---
+
+```{ojs}
+//| output: false
+W = FileAttachment("results/web.json").json()
+q = (a, p) => d3.quantile(a, p)
+ci = a => ({lo: q(a, 0.05), mid: q(a, 0.5), hi: q(a, 0.95)})
+share = (a, f) => a.filter(f).length / a.length
+pct = d3.format(".1%")
+pct0 = d3.format(".0%")
+int = d3.format(",.0f")
+dec1 = d3.format(".1f")
+eur = x => (x < 0 ? "−€" : "€") + d3.format(",.0f")(Math.abs(x))
+navy = "#1f4e79"
+red = "#c0392b"
+green = "#2e7d4f"
+amber = "#c98a00"
+grey = "#9aa5b1"
+S = W.lam_mult[0].length
+BOM = W.bom
+YEAR = W.year
+P0 = W.profile
+arr = (ea, t) => Math.exp(ea / W.k_b * (1 / (W.t_ref + 273.15) - 1 / (t + 273.15)))
+// design options change the parts list, exactly as apply_design() in analysis.py
+design = (r, p) => {
+  let x = {...r}
+  if (p.ssr && x.wearout === "relay") x = {...x, part: "MOSFET solid-state output", fit_ref: 15, wearout: "none"}
+  if (p.big_caps && x.ref === "C1-C2") x = {...x, life_param: 10000}
+  return x
+}
+b10toEta = (l10, beta) => l10 / Math.pow(-Math.log(0.9), 1 / beta)
+etaOf = (r, p) => {
+  const t = p.t_amb + r.dt_self_k
+  if (r.wearout === "ecap") return b10toEta(r.life_param * Math.pow(2, (r.t_rated_c - t) / 10), r.beta)
+  if (r.wearout === "relay") return b10toEta(r.life_param * p.relay_load_mult / p.relay_ops_h, r.beta)
+  if (r.wearout === "opto") return p.opto_eta_ref * Math.pow(10 / p.opto_if_ma, p.opto_n) / arr(r.ea_ev, t)
+  return null
+}
+nouns = ({relay: "relays", opto: "optocouplers", ecap: "electrolytic capacitors"})
+parts = p => BOM.map((r0, i) => {
+  const r = design(r0, p)
+  return {i, ref: r.ref, part: r.part, noun: nouns[r.wearout] || r.part.toLowerCase() + "s", qty: r.qty, beta: r.beta, eta: etaOf(r, p),
+          lam: r.qty * r.fit_ref * 1e-9 * arr(r.ea_ev, p.t_amb + r.dt_self_k)}
+})
+// cumulative hazard of one BOM line, Monte Carlo draw j, at t hours
+H = (c, j, t) => c.lam * W.lam_mult[c.i][j] * t + (c.eta ? c.qty * Math.pow(t / (c.eta * W.life_mult[c.i][j]), c.beta) : 0)
+// expected failures of one BOM line over T hours, failed parts replaced in place (renewal equation)
+renew = (c, j, T, n) => {
+  if (!c.eta) return H(c, j, T)
+  const dt = T / n, F = d3.range(n + 1).map(k => 1 - Math.exp(-H(c, j, k * dt) / c.qty)), M = [0]
+  for (let m = 1; m <= n; m++) { let s = F[m]; for (let k = 1; k <= m; k++) s += M[m - k] * (F[k] - F[k - 1]); M.push(s) }
+  return c.qty * M[n]
+}
+tInt = d3.range(0, 150.01, 0.5)   // years
+run = p => {
+  const C = parts(p)
+  const R = d3.range(S).map(j => tInt.map(y => Math.exp(-d3.sum(C, c => H(c, j, y * YEAR)))))
+  const mttfD = R.map(row => d3.sum(d3.range(1, row.length), k => (row[k] + row[k - 1]) / 4))
+  const b10D = R.map(row => { const k = row.findIndex(v => v < 0.9); const a = row[k - 1], b = row[k]; return tInt[k - 1] + (a - 0.9) / (a - b) * 0.5 })
+  const h10 = C.map(c => d3.mean(d3.range(S), j => renew(c, j, 10 * YEAR, 120)))
+  const tot = d3.sum(h10)
+  return {C, mttfD, mttf: ci(mttfD), b10: ci(b10D), r10: ci(R.map(row => row[20])),
+          share: C.map((c, k) => ({ref: c.ref, part: c.part, noun: c.noun, s: h10[k] / tot})).sort((a, b) => b.s - a.s),
+          fail10: tot,
+          curve: tInt.filter(y => y <= 20).map((y, k) => ({y, ...ci(R.map(row => row[k]))}))}
+}
+base = run(P0)
+yrs = x => `${dec1(x)} years`
+cmpPlot = (a, b, la, lb) => {
+  const rows = [...a.curve.map(d => ({...d, name: la})), ...b.curve.map(d => ({...d, name: lb}))]
+  return Plot.plot({
+    height: 280, marginLeft: 50, grid: true,
+    x: {label: "Years in service, 24/7 →", domain: [0, 20]},
+    y: {label: "↑ Boards still working", tickFormat: ".0%", domain: [0, 1]},
+    color: {legend: true, domain: [la, lb], range: [grey, navy]},
+    marks: [
+      Plot.areaY(rows, {x: "y", y1: "lo", y2: "hi", fill: "name", fillOpacity: 0.15, z: "name"}),
+      Plot.line(rows, {x: "y", y: "mid", stroke: "name", z: "name", strokeWidth: 2}),
+      Plot.ruleX([10], {stroke: "#777", strokeDasharray: "4,3"})
+    ]
+  })
+}
+```
+
+::: {.hero-stats}
+::: {.stat}
+[200 → 8 years]{.big}
+the handbook "MTBF" against the typical life of a board in service, once parts that wear out are counted
+:::
+::: {.stat}
+[96%]{.big}
+of the failures in the first ten years come from two parts: the relays and the optocouplers
+:::
+::: {.stat}
+[216, not 97]{.big}
+relays a warehouse should stock to serve 500 boards for 5 years with 95% confidence, against the 97 it expects to use
+:::
+:::
+
+::: {.assumptions}
+[**Your numbers.** How many boards you have in the field, and what one failure in the field costs you (service visit, downtime, shipping). Every fleet figure below follows them.]{.bar-title}
+
+```{ojs}
+viewof fleet = Inputs.range([50, 5000], {value: W.fleet, step: 50, label: "Boards in the field"})
+viewof cField = Inputs.range([50, 5000], {value: W.field_cost, step: 50, label: "Cost of one field failure (€)"})
+html`<div class="be">Today's design: about <b>${int(fleet * base.fail10 / 10)}</b> field failures a year over the first ten years, or <b>${eur(fleet * base.fail10 / 10 * cField)}</b> a year</div>`
+```
+:::
+
+## The problem every hardware maker has
+
+An electronics board goes into a cabinet and is expected to run for years. Customers ask *how long will it last?* Service teams ask *how many will come back?* The warehouse asks *how many spare parts should we keep, and of what?*
+
+The usual answer is an **MTBF from a reliability handbook**: add up a failure rate for every resistor, capacitor and chip, and invert. It is quick, and it is often wrong by an order of magnitude, because it counts only *random* failures. Relays wear out with every switch. Electrolytic capacitors dry out faster when they are warm. Optocouplers dim. Those **wear-out** failures arrive years before the handbook's number, and they come in waves, which is exactly what the warehouse has to plan for.
+
+The datasheets already contain what is needed: rated endurance, rated switching cycles, temperature ratings. The real questions are:
+
+- *How long will a typical board last, and when will the first 10% fail?*
+- *Which parts are the weak points, and is it worth upgrading them?*
+- *What if the cabinet runs hotter, or the relays switch more often than planned?*
+- *How many spares do we need, and how sure can we be, before a single board has come back?*
+
+This page answers them for a typical **24 V industrial I/O board**, starting from its schematic and the datasheets of its parts. Everything below is live: **move the sliders and the answers recompute in your browser** from the model. Start with your own fleet and costs in the yellow bar: they stay with you down the page.
+
+::: {.callout-important}
+## Honest about the data
+This is an **example board**, designed for this page, built from real parts with real datasheets. There is no field data yet, so the model rests on the datasheets and on handbook-style failure rates, each with an honest margin. That is the situation of every new product. [Engineer meets field data](#engineer-meets-field-data) shows how the first returns from the field sharpen the answers.
+:::
+
+## The board
+
+A 24 V input with fuse, reverse-polarity and surge protection; a switching regulator to 5 V and a linear one to 3.3 V; a microcontroller; **four isolated digital inputs** (optocouplers) and **two relay outputs**. One input channel and one output are drawn; the others are identical. The two parts drawn in red are the weak points the model finds below.
+
+```{ojs}
+FileAttachment("results/board_schematic.svg").image({style: "width: 100%; height: auto;", alt: "Schematic of the industrial I/O board: 24 V input protection, buck converter, LDO, microcontroller, optocoupler input and relay output"})
+```
+
+::: {.callout-note collapse="true"}
+## The parts list, with the datasheet figures the model uses
+
+```{ojs}
+html`<table class="table limits"><thead><tr><th>Ref</th><th>Part</th><th>Type</th><th>Qty</th><th>Random rate at 40 °C (FIT)</th><th>Wear-out from the datasheet</th></tr></thead><tbody>
+${BOM.map(r => html`<tr><td>${r.ref}</td><td>${r.part}</td><td>${r.mpn}</td><td>${r.qty}</td><td>${r.fit_ref}</td><td>${r.wearout === "none" ? "–" : r.source}</td></tr>`)}
+</tbody></table>`
+```
+
+FIT = failures per billion hours, per part. Random rates are handbook-style values (SN 29500 / IEC 61709 order of magnitude), each with a factor-3 margin.
+:::
+
+## How the model thinks
+
+A handbook calculation multiplies a few tables. A Bayesian model starts from the same engineering knowledge, keeps track of **how sure** each number is, and adds what the datasheets say about **ageing**.
+
+```{mermaid}
+%%| fig-width: 7
+flowchart LR
+  D["<b>Datasheets</b><br/>capacitor endurance<br/>relay switching cycles<br/>LED ageing"] --> M
+  H["<b>Engineering knowledge</b><br/>handbook failure rates<br/>with a margin"] --> M
+  O["<b>Operating conditions</b><br/>cabinet temperature<br/>switching rate"] --> M
+  M(("<b>Bayesian<br/>model</b>")) --> P["<b>Answers with uncertainty</b><br/>life, weak points,<br/>spares, with a range"]
+  F["<b>Field returns</b><br/>(when they arrive)"] -.-> M
+  P --> Q["<b>What-if questions</b><br/>change a condition<br/>or a part, see the result"]
+```
+
+1. **Random failures.** Every part has a small, constant chance of failing at any moment. The handbook gives the order of magnitude; heat raises it (the Arrhenius law). The model takes each rate with a factor-3 margin, because handbook values are rough.
+2. **Wear-out.** Some parts age. A capacitor rated for 6,000 hours at 105 °C lasts about twice as long for every 10 °C cooler it runs. A relay rated for 100,000 switches lasts 100,000 switches, whether that takes two years or twenty. Those lives come straight from the datasheets, again with a margin.
+3. **The board fails when any part fails.** The model combines all parts, 200 times over with different plausible values, so every answer comes with a range.
+
+::: {.callout-note collapse="true"}
+## For the engineers and statisticians: the full model
+
+Each BOM line $i$ (quantity $n_i$) has cumulative hazard
+$$
+H_i(t) = n_i\,\lambda_i\,\pi_T(T_i)\,t \;+\; n_i\left(\frac{t}{\eta_i}\right)^{\beta_i},
+\qquad \pi_T(T) = \exp\!\Big[\tfrac{E_a}{k_B}\Big(\tfrac{1}{T_{\text{ref}}} - \tfrac{1}{T}\Big)\Big],\ T_{\text{ref}} = 40\,°\text{C},
+$$
+with part temperature $T_i$ = cabinet air + self-heating. The board's reliability is $R(t) = \exp\big(-\sum_i H_i(t)\big)$; mean life $=\int_0^\infty R(t)\,dt$.
+
+**Priors.** $\lambda_i \sim \text{LogNormal}(\log \lambda_i^{\text{handbook}}, \log 3/1.645)$ (factor 3 at the 95th percentile). Wear-out scales get a LogNormal(0, 0.3) multiplier for part-to-part spread and datasheet-to-field differences.
+
+**Wear-out lives** (datasheet ratings are treated as the life by which 10% have failed, $\eta = L_{10}/(-\ln 0.9)^{1/\beta}$):
+
+- *Electrolytic capacitors* ($\beta = 3$): $L_{10} = L_{\text{rated}}\cdot 2^{(105 - T_{\text{core}})/10}$.
+- *Relays* ($\beta = 2$): $L_{10} = N_{\text{electrical}}\cdot m_{\text{load}} / (\text{switches per hour})$, with $N = 100{,}000$ and $m_{\text{load}} = 3$ for light loads.
+- *Optocouplers* ($\beta = 2$): failure when the LED has dimmed below the design margin; $\eta = \eta_{\text{ref}}\,(10\,\text{mA}/I_F)^{1.5}/\pi_T$, $\eta_{\text{ref}} = 400{,}000$ h. This is the least certain input on the page.
+
+Spare parts use the posterior predictive: replacements of line $i$ in a fleet of $N$ boards over $T$ are Poisson around $N M_i(T)$, where $M_i$ is the renewal function (failed parts replaced in place, solved monthly), mixed over the 200 draws. The same draws are used here in the browser and in `analysis.py`.
+:::
+
+### Engineer meets field data
+
+Once boards are in the field, every one that runs without failing, and every one that comes back, is evidence. Set how much field experience you have, and how many boards came back with a *random* failure (not a worn-out relay or optocoupler: those are counted separately). The grey curve is the handbook belief alone. The blue curve is the answer after the field data.
+
+```{ojs}
+viewof bYears = Inputs.range([0, 3000], {value: 600, step: 50, label: "Board-years in the field"})
+viewof kFail = Inputs.range([0, 40], {value: 9, step: 1, label: "Random failures seen"})
+```
+
+```{ojs}
+//| output: false
+// conjugate Gamma–Poisson update of the board's random failure rate, in FIT
+pr = W.summary.random_rate_prior_fit
+a0 = 1 / pr[1] ** 2
+b0 = a0 / pr[0]
+expo = bYears * YEAR * 1e-9   // exposure in units of 1e9 hours
+a1 = a0 + kFail
+b1 = b0 + expo
+fitG = d3.range(50, 3001, 10)
+dens = (a, b) => { const l = fitG.map(x => (a - 1) * Math.log(x) - b * x), m = d3.max(l), w = l.map(v => Math.exp(v - m)), t = d3.sum(w); return w.map(v => v / t) }
+gq = (w, p) => { let c = 0; for (let i = 0; i < w.length; i++) { c += w[i]; if (c >= p) return fitG[i] } return fitG.at(-1) }
+wP0 = dens(a0, b0)
+wP1 = dens(a1, b1)
+demoRows = [...fitG.map((x, i) => ({x, y: wP0[i], name: "Handbook belief alone"})), ...fitG.map((x, i) => ({x, y: wP1[i], name: "After the field data"}))]
+mean1 = a1 / b1
+```
+
+```{ojs}
+Plot.plot({
+  height: 240, marginLeft: 10,
+  x: {label: "Random failure rate of one board (FIT) →", domain: [0, 2000]},
+  y: {axis: null},
+  color: {legend: true, domain: ["Handbook belief alone", "After the field data"], range: [grey, navy]},
+  marks: [
+    Plot.areaY(demoRows.filter(d => d.name.startsWith("After")), {x: "x", y: "y", fill: navy, fillOpacity: 0.15}),
+    Plot.line(demoRows, {x: "x", y: "y", stroke: "name", z: "name", strokeWidth: 2})
+  ]
+})
+```
+
+```{ojs}
+html`<div class="qa">${md`After **${int(bYears)} board-years** with **${kFail} random failures** (raw rate ${bYears ? int(kFail / expo) + " FIT" : "unknown"}), the model puts the random failure rate at **${int(mean1)} FIT** (90% range ${int(gq(wP1, 0.05))}–${int(gq(wP1, 0.95))}), against **${int(pr[0])} FIT** from the handbook alone. ${bYears < 200 ? "With this little field time, the handbook still carries most of the weight. Try 0 failures in 2,000 board-years: good news, but the model stays sceptical of a single quiet year." : Math.abs(mean1 - pr[0]) / pr[0] < 0.25 ? "The field agrees with the handbook, and the range has narrowed: you can now quote the number with confidence." : mean1 > pr[0] ? "The field is worse than the handbook said. Look for the cause in the returned boards before the warehouse runs short." : "The field is better than the handbook said, and the evidence is strong enough to say so."}`}</div>`
+```
+
+## What the model finds
+
+```{ojs}
+Plot.plot({
+  height: 250, marginLeft: 230, marginRight: 50,
+  x: {label: "Share of failures in the first 10 years →", tickFormat: ".0%", domain: [0, 1]},
+  y: {label: null, domain: base.share.slice(0, 6).map(d => `${d.ref}  ${d.part}`)},
+  marks: [
+    Plot.barX(base.share.slice(0, 6), {x: "s", y: d => `${d.ref}  ${d.part}`, fill: (d, i) => i < 2 ? red : navy, rx: 2, tip: true,
+      title: d => `${d.ref} ${d.part}: ${pct(d.s)} of failures`}),
+    Plot.text(base.share.slice(0, 6), {x: "s", y: d => `${d.ref}  ${d.part}`, text: d => d.s < 0.01 ? "<1%" : pct0(d.s), dx: 6, textAnchor: "start", fill: "#333"})
+  ]
+})
+```
+
+```{ojs}
+html`<div class="qa">${md`A typical board lasts **${yrs(base.mttf.mid)}** (90% range ${dec1(base.mttf.lo)}–${dec1(base.mttf.hi)}). The first **10% fail after ${yrs(base.b10.mid)}** (${dec1(base.b10.lo)}–${dec1(base.b10.hi)}), and **${pct0(base.r10.mid)}** are still working after ten years. The handbook MTBF, counting random failures only, says **${int(W.summary.handbook_mtbf_y)} years**.
+
+**${pct0(base.share[0].s + base.share[1].s)}** of the failures in the first ten years come from the **${base.share[0].noun}** and the **${base.share[1].noun}**. The capacitors, usually blamed first, hardly matter at 40 °C: they run 60 °C below their rating, where their life is measured in decades.`}</div>`
+```
+
+### How far to trust it
+
+No board has come back yet, so the numbers rest on the datasheets, and the model says so: the 90% range on typical life is wider than a factor of two. Three inputs carry most of the uncertainty, in this order:
+
+1. **Optocoupler ageing** is the least documented: datasheets show typical ageing curves, not guaranteed lives. A short accelerated test (1,000 hours at high temperature and current) would pin it down.
+2. **The relays' real load and switching rate.** The datasheet life is exact; how hard your application uses the relay is not. Logging the switching count in the firmware costs nothing.
+3. **Handbook failure rates** for the rest. They hardly matter here: wear-out dominates.
+
+## Four what-if questions
+
+Each question below is a decision a hardware, service or supply manager actually faces. Change the controls to explore it. Every answer is recomputed from 200 draws of the model, so the ranges are real uncertainty, not decoration.
+
+### 1. What if the cabinet runs hotter?
+
+The board was planned for 40 °C inside the cabinet. In a sunny hall, next to a drive, or with a blocked fan, it can be 15 °C more. Heat speeds up every chemical ageing process.
+
+```{ojs}
+viewof tAmb = Inputs.range([20, 70], {value: 55, step: 1, label: "Air in the cabinet (°C)"})
+```
+
+```{ojs}
+//| output: false
+hot = run({...P0, t_amb: tAmb})
+pWorse1 = share(d3.range(S), j => hot.mttfD[j] < base.mttfD[j])
+```
+
+```{ojs}
+cmpPlot(base, hot, "Planned: 40 °C", `Scenario: ${tAmb} °C`)
+```
+
+```{ojs}
+html`<div class="qa">${md`At **${tAmb} °C**, a typical board lasts **${yrs(hot.mttf.mid)}** (${dec1(hot.mttf.lo)}–${dec1(hot.mttf.hi)}) instead of ${yrs(base.mttf.mid)}; **${pct0(hot.r10.mid)}** survive ten years instead of ${pct0(base.r10.mid)}. For your fleet, that is **${int(Math.abs(fleet * (hot.fail10 - base.fail10) / 10))}** ${hot.fail10 >= base.fail10 ? "extra" : "fewer"} field failures a year (${eur(Math.abs(fleet * (hot.fail10 - base.fail10) / 10 * cField))}). Chance the board's life is shorter than at 40 °C: **${pct0(pWorse1)}**.
+
+The main weak points are now the **${hot.share[0].noun}** (${pct0(hot.share[0].s)} of failures). ${tAmb >= 50 ? "Heat hits the optocouplers hardest: their LEDs dim faster. A cabinet fan, or a lower LED current (question 3), protects them." : tAmb <= 30 ? "A cool cabinet buys years for the optocouplers, but not for the relays: they wear by switching, not by heat." : "Try 55 °C, a cabinet in a warm hall."}`}</div>`
+```
+
+### 2. What if the relays work harder?
+
+The relays were planned to switch 6 times an hour, at a light load. A new customer wants to switch a valve every 2 minutes, or a heavier load.
+
+```{ojs}
+viewof ops = Inputs.range([1, 60], {value: 30, step: 1, label: "Switches per hour, per relay"})
+viewof load = Inputs.radio(["Light load (about 2 A)", "Rated load (10 A)"], {value: "Light load (about 2 A)", label: "Load on the contacts"})
+```
+
+```{ojs}
+//| output: false
+lm = load.startsWith("Light") ? P0.relay_load_mult : 1
+busy = run({...P0, relay_ops_h: ops, relay_load_mult: lm})
+relayL10 = BOM.find(r => r.wearout === "relay").life_param * lm / ops / YEAR
+```
+
+```{ojs}
+cmpPlot(base, busy, "Planned: 6 per hour, light load", `Scenario: ${ops} per hour, ${load.startsWith("Light") ? "light" : "rated"} load`)
+```
+
+```{ojs}
+html`<div class="qa">${md`At **${ops} switches an hour** under a **${load.startsWith("Light") ? "light" : "rated"} load**, the datasheet's ${int(BOM.find(r => r.wearout === "relay").life_param * lm)} switches are used up in **${yrs(relayL10)}** (the life by which 10% of relays have failed). A typical board lasts **${yrs(busy.mttf.mid)}** (${dec1(busy.mttf.lo)}–${dec1(busy.mttf.hi)}), and the first 10% fail after **${yrs(busy.b10.mid)}**. For your fleet: **${int(fleet * busy.fail10 / 10)}** field failures a year over the first ten years, against ${int(fleet * base.fail10 / 10)} as planned.
+
+${relayL10 < 2 ? "**The relay will not last the warranty.** Switch to solid-state outputs for this customer (question 3), or quote a relay replacement in the service contract." : relayL10 < 6 ? "The relay becomes a consumable: plan for it in the service schedule and in the spares (question 4)." : "At this rate, the relay is not the problem."}`}</div>`
+```
+
+### 3. Which design change is worth it?
+
+Three changes an engineer might propose. Each costs something: a solid-state output is dearer than a relay, a larger capacitor needs board space, a lower LED current leaves less margin on the input. Tick them and see what they buy.
+
+```{ojs}
+viewof mods = Inputs.checkbox(["Relays → solid-state outputs", "Input capacitors → 10,000 h, 10 mm", "Optocoupler LED current 10 → 5 mA"], {value: ["Relays → solid-state outputs"], label: "Design changes"})
+```
+
+```{ojs}
+//| output: false
+P3 = ({...P0, ssr: mods.includes("Relays → solid-state outputs"), big_caps: mods.some(m => m.startsWith("Input")), opto_if_ma: mods.some(m => m.startsWith("Opto")) ? 5 : 10})
+better = run(P3)
+pBetter = share(d3.range(S), j => better.mttfD[j] > base.mttfD[j])
+saved = fleet * (base.fail10 - better.fail10) / 10
+```
+
+```{ojs}
+cmpPlot(base, better, "Today's design", mods.length ? "With the changes" : "No change ticked")
+```
+
+```{ojs}
+html`<div class="qa">${md`${mods.length ? `With **${mods.map(m => m.toLowerCase()).join("**, **")}**, a` : "With no change, a"} typical board lasts **${yrs(better.mttf.mid)}** (${dec1(better.mttf.lo)}–${dec1(better.mttf.hi)}) instead of ${yrs(base.mttf.mid)}, and **${pct0(better.r10.mid)}** survive ten years. Chance the change makes the board last longer: **${pct0(pBetter)}**.
+
+For your fleet of ${int(fleet)}, that avoids **${int(saved)} field failures a year**, worth **${eur(saved * cField)} a year**, or **${eur(saved * cField * 10 / fleet)} per board** over ten years: the most the change can cost per board and still pay for itself. ${mods.some(m => m.startsWith("Input")) && mods.length === 1 ? "The bigger capacitors buy nothing at 40 °C: they were never the problem. They would start to matter only in a cabinet well above 60 °C." : mods.some(m => m.startsWith("Opto")) ? "Halving the LED current slows its ageing, but leaves less signal at the start: check the input still switches cleanly at the end of life." : better.share[0] ? `The main weak points are now the **${better.share[0].noun}** (${pct0(better.share[0].s)} of failures).` : ""}`}</div>`
+```
+
+### 4. How many spares should the warehouse hold?
+
+The warehouse must hold enough parts to repair the fleet's failures for the service period, without tying up money in stock that will never be used. The expected number of failures is not enough: some years are worse, and the model's own uncertainty adds to that. Set the service period and how often you accept running out.
+
+```{ojs}
+viewof spYears = Inputs.range([1, 10], {value: 5, step: 1, label: "Service period (years)"})
+viewof level = Inputs.range([80, 99.5], {value: 95, step: 0.5, label: "Chance of never running out (%)"})
+viewof spDesign = Inputs.toggle({label: "Use the design changes from question 3", value: false})
+```
+
+```{ojs}
+//| output: false
+// Poisson replacements per BOM line, mixed over the draws (posterior predictive)
+stock = (c, N, T, lev) => {
+  const mu = d3.range(S).map(j => N * renew(c, j, T, Math.round(12 * T / YEAR)))
+  const lp = mu.map(m => -m), cdf = lp.map(Math.exp)
+  let k = 0
+  while (d3.mean(cdf) < lev && k < 1e5) {
+    k++
+    for (let j = 0; j < S; j++) { lp[j] += Math.log(mu[j]) - Math.log(k); cdf[j] += Math.exp(lp[j]) }
+  }
+  return {exp: d3.mean(mu), k}
+}
+spRows = parts(spDesign ? P3 : P0)
+  .map(c => ({ref: c.ref, part: c.part, noun: c.noun, ...stock(c, fleet, spYears * YEAR, level / 100)}))
+  .sort((a, b) => b.exp - a.exp).slice(0, 6)
+```
+
+```{ojs}
+html`<table class="table limits"><thead><tr><th>Ref</th><th>Part</th><th>Expected replacements</th><th>Stock for ${level}%</th></tr></thead><tbody>
+${spRows.map(r => html`<tr><td>${r.ref}</td><td>${r.part}</td><td>${dec1(r.exp)}</td><td><b>${int(r.k)}</b></td></tr>`)}
+</tbody></table>`
+```
+
+```{ojs}
+html`<div class="qa">${md`To serve **${int(fleet)} boards for ${spYears} years** and run out with at most **${dec1(100 - level)}%** chance, stock **${int(spRows[0].k)} ${spRows[0].noun}** (the fleet is expected to use ${int(spRows[0].exp)}) and **${int(spRows[1].k)} ${spRows[1].noun}** (expected ${int(spRows[1].exp)}). Everything else is covered by a handful of spares.
+
+The gap between "expected" and "stock" is the price of not knowing: the datasheet lives could be off by 30%, and a warehouse sized to the average runs out in about half of all futures. ${spRows[0].k > 1.6 * spRows[0].exp ? "The first year of field returns will narrow this gap more than anything else: update the model then, and release the extra stock." : "The stock is close to the expected use: the forecast is tight."}`}</div>`
+```
+
+## What the hardware and supply managers take away
+
+With the default assumptions (40 °C cabinet, relays switching 6 times an hour at a light load), the plan writes itself:
+
+1. **Don't quote the handbook MTBF as a life.** 200 years of random failures hide a typical life of about 8 years, and a first 10% after about 3.
+2. **Fix the relays first.** They cause about 60% of the failures. For customers who switch often, solid-state outputs almost double the board's life.
+3. **Protect the optocouplers from heat.** In a 55 °C cabinet they become the main weak point; a lower LED current or a fan helps more than any capacitor upgrade.
+4. **Don't pay for bigger capacitors.** At this temperature they are not the problem.
+5. **Stock spares for the range, not the average**, then update the model with the first field returns and release the extra stock.
+
+And for each point, the manager knows **how sure** it is, because the model says so.
+
+## What Human Intelligence brings
+
+::: {.pitch}
+**Your datasheets and your engineers' knowledge, used.** Rated endurance, switching cycles and temperature ratings go into the model explicitly, as numbers you can see and change. That is how it gives useful answers before the first board has come back.
+
+**Uncertainty you can act on.** Every life, every weak point and every spare-part count comes with its range. You'll know when a short accelerated test is worth more than another month of debate.
+
+**What-if, not just what-was.** Change the cabinet temperature, the switching rate or a part, and see the consequence before you build the board, as on this page.
+
+**From the schematic to the warehouse.** The same model answers the designer (which part to upgrade), the service manager (how many will come back) and the supply chain (how many spares to hold).
+
+**Yours to keep.** Open, reproducible code (Python) and an interactive page like this one, built on your own schematics, datasheets and field returns.
+:::
+
+Have a product in the field, a new design, or a warehouse full of the wrong spares? **[Let's talk](../about.qmd)**.
+
+## Data, method and caveats
+
+- **The board is an example**, designed for this page from real parts. Its datasheet figures: Panasonic EEU-FR capacitors (5,000–10,000 h at 105 °C depending on case size; 6,000 h for the 8 mm case), Omron G5LE relays (100,000 electrical operations minimum, 10,000,000 mechanical), Sharp PC817 optocouplers (LED ageing following the method of Würth Elektronik application note ANO006 and Renesas' CTR documentation).
+- **Random failure rates are handbook-style assumptions** of the right order of magnitude (SN 29500 / IEC 61709), not certified values, each with a factor-3 margin.
+- **Optocoupler ageing is the least certain input**: its reference life is an assumption, not a datasheet value.
+- **Relays:** a light load is assumed to triple the datasheet's electrical endurance, as Omron's load curves suggest; at rated load, choose "Rated load" in question 2.
+- **Capacitors:** the 10-degree rule is applied without an upper cap; at low temperatures it can promise more life than the electrolyte's shelf life.
+- **Spare parts** assume a failed part is replaced in place and the board goes back into service.
+- **Reproducible:** the full code is in this repository (`analysis.py`, `schematic.py`). Results on this page come from `results/web.json`, regenerated on every run.

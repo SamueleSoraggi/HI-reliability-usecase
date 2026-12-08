@@ -1,0 +1,19 @@
+ref,part,mpn,qty,category,fit_ref,ef,ea_ev,dt_self_k,wearout,life_param,t_rated_c,beta,source
+F1,Fuse 2A slow-blow,Littelfuse 0154002,1,fuse,5,3,0.15,5,none,,,,handbook-style prior
+D1,TVS 33V,SMBJ33A,1,diode,5,3,0.4,3,none,,,,handbook-style prior
+D2,Reverse-polarity Schottky,SS34,1,diode,4,3,0.4,15,none,,,,handbook-style prior
+C1-C2,E-cap input 100uF/35V (8mm case),Panasonic EEU-FR1V101,2,ecap,3,3,0.4,5,ecap,6000,105,3,"Datasheet: 6000 h @105 C (8 mm case, RS 766-0075)"
+U1,Buck 24V->5V 3A,TI LMR33630,1,ic_power,15,3,0.6,25,none,,,,handbook-style prior (vendor FIT tables give same order)
+L1,Power inductor 10uH,Wurth 7447779,1,inductor,2,3,0.3,20,none,,,,handbook-style prior
+C3-C4,E-cap output 470uF/16V (10mm case),Panasonic EEU-FR1C471,2,ecap,3,3,0.4,8,ecap,10000,105,3,"Datasheet: 10000 h @105 C (10 mm+ cases)"
+U2,LDO 5V->3.3V,TLV1117-33,1,ic_power,10,3,0.6,15,none,,,,handbook-style prior
+U3,32-bit MCU,STM32F4 class,1,ic_digital,40,3,0.5,10,none,,,,handbook-style prior
+Y1,Crystal 8MHz,generic,1,crystal,10,3,0.3,0,none,,,,handbook-style prior
+C5-C34,MLCC X7R,generic 0603,30,mlcc,1,3,0.35,3,none,,,,handbook-style prior
+R1-R60,Thick-film chip resistor,generic 0603,60,resistor,0.2,3,0.15,3,none,,,,handbook-style prior
+U4-U7,Optocoupler digital input (IF 10 mA),Sharp PC817,4,opto,20,3,0.5,5,opto,10,,2,"Wear-out = LED CTR loss (Renesas / Wurth ANO006 method); eta assumed"
+Q1-Q2,Relay driver NPN,BC817,2,transistor,3,3,0.4,5,none,,,,handbook-style prior
+D3-D4,Relay flyback diode,1N4148W,2,diode,3,3,0.4,3,none,,,,handbook-style prior
+K1-K2,Relay 10A SPDT,Omron G5LE-1,2,relay,10,3,0.3,10,relay,100000,,2,"Datasheet: 100,000 ops min electrical; 10,000,000 mechanical"
+J1-J3,Terminal block (per pole),Phoenix MKDS 1.5,12,connector,2,3,0.2,0,none,,,,handbook-style prior
+PCB,PCB + solder joints,4-layer FR4,1,pcb,10,3,0.3,0,none,,,,handbook-style prior
